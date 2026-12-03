@@ -325,7 +325,12 @@ final class ExecutionGateway(address:String, profileDirectory:Option[java.nio.fi
       val method=e.getRequestMethod
       val hasBody=contentLength>0||e.getRequestHeaders.getFirst("Transfer-Encoding")!=null||Set("POST","PUT","PATCH","PROPPATCH","REPORT")(method)
       val payload=if(hasBody)new ExecutionUploadBody(e.getRequestBody,contentLength,maxUploadBytes)else null
-      val response=client.newCall(request.method(method,payload).build()).execute()
+      // a destination the network policy refuses is said in words (BrowserNetworkRefused), never the JDK's "SOCKS: Connection not allowed by ruleset"
+      val response=try client.newCall(request.method(method,payload).build()).execute() catch {
+        case socks:java.net.SocketException if robobrowser.BrowserNetworkRefused.bySocks(socks)=>
+          val u=URI.create(url)
+          throw networkPolicy.refusal(u.getHost,if(u.getPort != -1)u.getPort else if(u.getScheme=="https")443 else 80).getOrElse(socks)
+      }
       try {
       val status=response.code()
       val headers=response.headers().toMultimap.asScala.toMap
@@ -379,7 +384,11 @@ final class ExecutionGateway(address:String, profileDirectory:Option[java.nio.fi
         val s=Option(sessions.get(bits(1))).getOrElse(throw new IllegalArgumentException("Execution session expired"))
         val upstream=Option(s.origins.get(bits(0))).getOrElse(throw new IllegalArgumentException("Unknown upstream origin"))
         proxy(e,s,upstream)
-      }catch{case ex:Exception=>if(e.getResponseCode<0)send(e,502,"text/plain",Option(ex.getMessage).getOrElse("Proxy failed").take(500).getBytes(UTF_8))else e.close()}
+      }catch{
+        case refused:robobrowser.BrowserNetworkRefused=>
+          if(e.getResponseCode<0){e.getResponseHeaders.set("Content-Security-Policy","sandbox; default-src 'none'; style-src 'unsafe-inline'");send(e,403,"text/html; charset=utf-8",refused.page)}else e.close()
+        case ex:Exception=>if(e.getResponseCode<0)send(e,502,"text/plain",Option(ex.getMessage).getOrElse("Proxy failed").take(500).getBytes(UTF_8))else e.close()
+      }
       true
     }else e.getRequestURI.getPath match {
       case "/"|"/execution"=>

@@ -40,6 +40,64 @@ class BrowserNetworkPolicySpec extends AnyFunSuite {
     intercept[IllegalArgumentException]{BrowserNetworkPolicy(List("*example.org"))}
   }
 
+  test("special-purpose ranges follow IANA's registries, each at its boundaries") {
+    val policy=BrowserNetworkPolicy()
+    def ok(ip:String):Unit=assert(policy.permitsAddress(InetAddress.getByName(ip)),s"$ip should be permitted")
+    def no(ip:String):Unit=assert(!policy.permitsAddress(InetAddress.getByName(ip)),s"$ip should be denied")
+    // 192.0.0.0/24 and 192.0.2.0/24 only, never all of 192.0.0.0/16: iana.org is 192.0.43.8
+    ok("192.0.43.8");no("192.0.0.8");no("192.0.2.1")
+    no("192.0.0.0");no("192.0.0.255");ok("192.0.1.0");ok("192.0.1.255")
+    no("192.0.2.0");no("192.0.2.255");ok("192.0.3.0");ok("191.255.255.255");ok("192.0.255.255");ok("192.1.0.0")
+    ok("192.0.0.9");ok("192.0.0.10");no("192.0.0.11");no("192.0.0.170")         // the two anycast addresses the registry marks global
+    no("192.88.99.0");no("192.88.99.255");ok("192.88.98.255");ok("192.88.100.0")
+    ok("192.31.196.1");ok("192.52.193.1");ok("192.175.48.1")                     // AS112-v4, AMT, Direct Delegation AS112: global
+    no("198.18.0.0");no("198.19.255.255");ok("198.17.255.255");ok("198.20.0.0")
+    no("198.51.100.0");ok("198.51.101.0");no("203.0.113.255");ok("203.0.114.0")
+    no("100.64.0.0");no("100.127.255.255");ok("100.63.255.255");ok("100.128.0.0")
+    no("172.16.0.0");no("172.31.255.255");ok("172.15.255.255");ok("172.32.0.0")
+    no("224.0.0.1");no("240.0.0.1");no("255.255.255.255");ok("223.255.255.255")
+    // IPv6: 2001::/23 except its global parts; Teredo, 6to4 and the documentation prefixes denied
+    no("2001::1");no("2001:0:4136:e378::1");no("2001:2::1");no("2001:1ff:ffff::1");ok("2001:200::1")
+    ok("2001:1::1");ok("2001:1::2");ok("2001:1::3");no("2001:1::4");no("2001:1::")
+    ok("2001:3::1");no("2001:4::1");ok("2001:4:112::1");no("2001:4:113::1")
+    no("2001:10::1");ok("2001:20::1");ok("2001:3f:ffff::1");no("2001:40::1")
+    no("2001:db8::1");ok("2001:db9::1");no("2002::1");ok("2003::1")
+    no("3fff::1");no("3fff:fff:ffff::1");ok("3fff:1000::1");ok("3ffe:ffff::1")
+    no("64:ff9b::808:808");no("5f00::1");ok("2606:4700::1111");no("4000::1")
+  }
+
+  test("a refused destination is said in words, and only a policy refusal reads as one to the SOCKS client") {
+    val policy=BrowserNetworkPolicy()
+    val refused=policy.refusal("127.0.0.1",80).getOrElse(fail("loopback refused"))
+    assert(refused.words=="This browser can't reach 127.0.0.1: that address isn't allowed.")
+    assert(refused.address.map(_.getHostAddress).contains("127.0.0.1"))
+    assert(new String(refused.page,"UTF-8").contains("can&#39;t reach 127.0.0.1"))
+    assert(policy.refusal("localhost",80).exists(r=>r.words.startsWith("This browser can't reach localhost (") && r.words.endsWith("): that address isn't allowed.")))
+    assert(policy.refusal("192.0.43.8",443).isEmpty)
+    assert(BrowserNetworkPolicy(allowedPorts=List(443)).refusal("192.0.43.8",80).map(_.words).contains("This browser can't reach 192.0.43.8 on port 80: that port isn't allowed."))
+    assert(BrowserNetworkPolicy(allowedHosts=List("example.com")).refusal("iana.org",443).map(_.words).contains("This browser can't reach iana.org: that site isn't allowed."))
+    assert(policy.refusal("no-such-name.invalid",443).isEmpty)
+    val proxy=new BrowserNetworkProxy(policy)
+    try {
+      def replyTo(host:String):Int={
+        val socket=new java.net.Socket("127.0.0.1",proxy.port);socket.setSoTimeout(10000)
+        try {
+          val out=socket.getOutputStream;val in=socket.getInputStream
+          out.write(Array[Byte](5,1,0));out.flush();assert(in.read()==5&&in.read()==0)
+          val name=host.getBytes("US-ASCII")
+          out.write(Array[Byte](5,1,0,3,name.length.toByte)++name++Array[Byte](0,80));out.flush()
+          assert(in.read()==5);in.read()
+        }finally socket.close()
+      }
+      assert(replyTo("127.0.0.1")==2,"a policy refusal is 'not allowed by ruleset'")
+      assert(replyTo("no-such-name.invalid")==4,"a name that does not resolve is 'host unreachable'")
+      // what a client of the gateway's kind (OkHttp over this proxy) meets for a refused destination
+      val http=new okhttp3.OkHttpClient.Builder().proxy(new java.net.Proxy(java.net.Proxy.Type.SOCKS,new InetSocketAddress("127.0.0.1",proxy.port))).build()
+      val thrown=intercept[java.io.IOException](http.newCall(new okhttp3.Request.Builder().url("http://127.0.0.1:9/").build()).execute().close())
+      assert(robobrowser.BrowserNetworkRefused.bySocks(thrown),thrown.toString)
+    }finally proxy.close()
+  }
+
   test("Chrome navigation, redirects, resources, workers and WebSockets cannot bypass destination policy") {
     val blockedHits=new AtomicInteger()
     val blocked=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0)
