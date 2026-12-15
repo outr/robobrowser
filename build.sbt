@@ -8,7 +8,7 @@ val developerURL: String = "https://matthicks.com"
 
 name := projectName
 ThisBuild / organization := org
-ThisBuild / version := "2.5.0-SNAPSHOT"
+ThisBuild / version := "2.5.0"
 
 ThisBuild / scalaVersion := "3.8.4"
 
@@ -42,16 +42,11 @@ ThisBuild / javaOptions ++= Seq(
 
 ThisBuild / Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-oDF")
 
-val scribeVersion: String = "3.18.0"
+val scribeVersion: String = "3.19.1"
 
-val rapidVersion: String = "2.9.9"
+val rapidVersion: String = "2.9.11"
 
-val spiceVersion: String = "1.10.9-SNAPSHOT6"
-
-// The current Spice snapshot is published to GitHub Packages.
-ThisBuild / resolvers += "GitHub Packages outr/spice" at "https://maven.pkg.github.com/outr/spice"
-ThisBuild / credentials ++= sys.env.get("GITHUB_TOKEN").map(token =>
-  Credentials("GitHub Package Registry", "maven.pkg.github.com", sys.env.getOrElse("GITHUB_ACTOR", "outr"), token)).toList
+val spiceVersion: String = "1.10.14"
 
 val jsoupVersion: String = "1.22.2"
 
