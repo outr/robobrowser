@@ -28,13 +28,17 @@ before = manifest()
 (out / 'source-hashes.json').write_text(json.dumps(before, indent=2))
 commands = [
     'mirror/test',
+    'mirror/Test/runMain spec.ExecutionOriginsAcceptance',
+    'mirror/Test/runMain spec.ExecutionCookieCopyAcceptance',
     'mirror/Test/runMain spec.ExecutionProfileAcceptance',
     'mirror/Test/runMain spec.ExecutionStorageAcceptance',
     'mirror/Test/runMain spec.ExecutionSocketAcceptance',
     'mirror/Test/runMain spec.ExecutionMediaSwitchAcceptance',
     'mirror/Test/runMain spec.ExecutionFilesAcceptance',
     'mirror/Test/runMain spec.ExecutionPopupAcceptance',
+    'mirror/Test/runMain spec.ExecutionDelegateAcceptance',
     'mirror/Test/runMain spec.ExecutionFormsAcceptance',
+    'mirror/Test/runMain spec.ExecutionConsentRedirectAcceptance',
     'mirror/Test/runMain spec.ExecutionFramesAcceptance',
     'mirror/Test/runMain spec.ExecutionMediaRetryAcceptance',
     'mirror/Test/runMain spec.ExecutionShadowAcceptance',
@@ -47,13 +51,13 @@ if args.endurance_seconds:
 print('Evidence:', out, flush=True)
 print('The managed port-8898 demo is not restarted by this command.', flush=True)
 # Prevent a stopped suite from copying passing artifacts from an earlier run.
-for name in ['single-execution', 'execution-profiles', 'execution-storage', 'execution-sockets', 'execution-media-switch', 'execution-files', 'execution-popups', 'execution-forms', 'execution-frames', 'execution-media-retry', 'execution-shadow', 'execution-handshake', 'execution-progressive', 'execution-endurance']:
+for name in ['execution-origins', 'execution-cookie-copy', 'single-execution', 'execution-profiles', 'execution-storage', 'execution-sockets', 'execution-media-switch', 'execution-files', 'execution-popups', 'execution-delegate', 'execution-forms', 'execution-consent', 'execution-frames', 'execution-media-retry', 'execution-shadow', 'execution-handshake', 'execution-progressive', 'execution-endurance']:
     previous = root / 'mirror' / 'target' / name
     if previous.exists():
         shutil.rmtree(previous)
 with (out / 'acceptance.log').open('w') as log:
     code = subprocess.run(['sbt', *commands], cwd=root, stdout=log, stderr=subprocess.STDOUT).returncode
-for name in ['single-execution', 'execution-profiles', 'execution-storage', 'execution-sockets', 'execution-media-switch', 'execution-files', 'execution-popups', 'execution-forms', 'execution-frames', 'execution-media-retry', 'execution-shadow', 'execution-handshake', 'execution-progressive'] + (['execution-endurance'] if args.endurance_seconds else []):
+for name in ['execution-origins', 'execution-cookie-copy', 'single-execution', 'execution-profiles', 'execution-storage', 'execution-sockets', 'execution-media-switch', 'execution-files', 'execution-popups', 'execution-delegate', 'execution-forms', 'execution-consent', 'execution-frames', 'execution-media-retry', 'execution-shadow', 'execution-handshake', 'execution-progressive'] + (['execution-endurance'] if args.endurance_seconds else []):
     source = root / 'mirror' / 'target' / name
     if source.exists():
         shutil.copytree(source, out / name)

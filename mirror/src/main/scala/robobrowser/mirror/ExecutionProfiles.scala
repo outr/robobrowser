@@ -26,15 +26,17 @@ private[mirror] final class ExecutionProfiles(root:Path) {
   }
   final class Lease private[ExecutionProfiles](val name:String,channel:FileChannel) extends AutoCloseable {
     private val path=directory.resolve(name+".json")
+    /** Its storage checkpoints' own directory (`ExecutionStorageStore.Files`): a file per origin and an index. */
+    val storageDirectory:Path=directory.resolve(name+".storage")
     private var closed=false
     val data:Json=if(Files.exists(path,LinkOption.NOFOLLOW_LINKS)){
-      require(!Files.isSymbolicLink(path)&&Files.size(path)<=16*1024*1024,"Invalid profile file")
+      require(!Files.isSymbolicLink(path)&&Files.size(path)<=ExecutionProfiles.FileLimit,"Invalid profile file")
       JsonParser(Files.readString(path))
     }else obj("id"->str(java.util.UUID.randomUUID().toString.replace("-","")),"origins"->obj(),"cookies"->arr())
     def save(value:Json):Unit=synchronized {
       require(!closed,"Profile lease closed")
       val bytes=JsonFormatter.Compact(value).getBytes(UTF_8)
-      require(bytes.length<=16*1024*1024,"Profile storage limit exceeded")
+      require(bytes.length<=ExecutionProfiles.FileLimit,"Profile storage limit exceeded")
       val temp=Files.createTempFile(directory,name+"-",".tmp",PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
       try {
         val output=FileChannel.open(temp,StandardOpenOption.WRITE)
@@ -44,4 +46,9 @@ private[mirror] final class ExecutionProfiles(root:Path) {
     }
     override def close():Unit=synchronized {if(!closed){closed=true;channel.close()}}
   }
+}
+
+private[mirror] object ExecutionProfiles {
+  /** A profile file's most: one written by 2.5.8 held every storage checkpoint (up to `ExecutionStorage.ProfileLimit`) and is read once to move them out. */
+  val FileLimit:Long=ExecutionStorage.ProfileLimit+128L*1024*1024
 }

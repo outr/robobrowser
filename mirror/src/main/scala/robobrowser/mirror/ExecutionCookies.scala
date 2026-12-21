@@ -40,6 +40,19 @@ private[mirror] final class ExecutionCookies(topURL:()=>String,onChange:()=>Unit
     matching(HttpUrl.get(url)).filterNot(_.httpOnly()).map(c=>s"${c.name()}=${c.value()}").mkString("; ")
   }
   def scriptWrite(url:String,line:String):Unit={synchronized {putCookie(HttpUrl.get(url),line,true)};onChange()}
+  /** Several script writes, each with its document URL, applied in order with one change notification. */
+  def scriptWrites(writes:Seq[(String,String)]):Unit=if(writes.nonEmpty){synchronized {writes.foreach((url,line)=>putCookie(HttpUrl.get(url),line,true))};onChange()}
+  /** Every cookie a document of `url`'s origin may read through `document.cookie`, at any path: never HttpOnly, never another
+    * site's, Secure only on HTTPS. The page keeps this copy and applies path and expiry itself (execution-bridge.js). */
+  def scriptCookies(url:String):List[Cookie]=synchronized {
+    val u=HttpUrl.get(url);clean()
+    values.values.filter(c=> !c.httpOnly()&&(!c.secure()||u.isHttps())&&ExecutionCookies.domainMatch(c,u.host())).toList
+  }
+  /** The script-visible copy for `url`'s origin: `{list:[{n,v,d,h,p,s,e}],version}`; `version` is a digest of the list alone. */
+  def scriptCopy(url:String):Json={
+    val list=arr(scriptCookies(url).map(c=>obj("n"->str(c.name()),"v"->str(c.value()),"d"->str(c.domain()),"h"->bool(c.hostOnly()),"p"->str(c.path()),"s"->bool(c.secure()),"e"->num(c.expiresAt())))*)
+    obj("list"->list,"version"->str(ExecutionCookies.digest(fabric.io.JsonFormatter.Compact(list))))
+  }
   def header(url:String,method:String="GET",navigation:Boolean=false):String=synchronized {
     val target=HttpUrl.get(url)
     val sameSite=scala.util.Try(site(HttpUrl.get(topURL()))==site(target)).getOrElse(false)
@@ -68,4 +81,12 @@ private[mirror] final class ExecutionCookies(topURL:()=>String,onChange:()=>Unit
     synchronized {lines.foreach(putCookie(url,_,false))}
     if(lines.nonEmpty)onChange()
   }
+}
+
+private[mirror] object ExecutionCookies {
+  def domainMatch(c:Cookie,host:String):Boolean=
+    if(c.hostOnly())host==c.domain()
+    else host==c.domain()||(host.endsWith("."+c.domain())&& !host.contains(':')&& !host.matches("[0-9.]+"))
+  def digest(text:String):String=
+    java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).take(8).map(b=>f"${b&0xff}%02x").mkString
 }

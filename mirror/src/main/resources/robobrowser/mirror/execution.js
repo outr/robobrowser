@@ -1,9 +1,14 @@
 'use strict';
+const askedToDelegate=new URLSearchParams(location.search).has('delegate');
 const token=location.hash.slice(1)||sessionStorage.getItem('rbMirrorToken')||'';
 if(token)sessionStorage.setItem('rbMirrorToken',token);history.replaceState(null,'',location.pathname);
 const $=id=>document.getElementById(id),frame=$('page');
 let session=null,port=null,requestId=0,generation=0,lifecycle=0,busy=false,polling=false;const pending=new Map();
 let agentEpoch=null,relayVersion=0;
+// whether the page hands its new windows and downloads to this shell (the demo leaves them to the browser unless asked), and those it handed over
+let delegateOpens=askedToDelegate;const opens=[];
+// the page's storage state as its bridge tells it (execution-storage.js): a failure is said in the status line, never over the page
+let storageState=null;
 function remember(){
   if(!session)return;sessionStorage.setItem('rbExecutionSession',session.id);
   if(session.profile)sessionStorage.setItem('rbExecutionProfile',session.profile);else sessionStorage.removeItem('rbExecutionProfile');
@@ -31,7 +36,10 @@ addEventListener('message',async event=>{
     // An old page can finish leaving while its replacement's location check is pending.
     // Retire the old relay without invalidating that newer handshake.
     if(d.event==='leaving'){if(generation===stamp)generation++;detach();$('status').textContent='Navigating';return;}
-    if(d.event==='connected'){$('status').textContent='Local scripts running';focusPolicy();startRelay().catch(fail);poll();return;}
+    if(d.event==='connected'){$('status').textContent='Local scripts running';focusPolicy();port.postMessage({op:'openPolicy',delegate:delegateOpens});startRelay().catch(fail);poll();return;}
+    // a new window or download the page asked for (when `delegateOpens`): the demo only lists them; an application opens them its own way
+    if(d.event==='open'){opens.push({kind:d.kind,url:d.url,local:d.local,from:d.from});return;}
+    if(d.event==='storage'){if(!d.frame)storageState=d;if(d.error||!d.restored)$('status').textContent='Local scripts running · storage: '+(d.restored?'not saved yet, retrying':'not restored')+(d.error?' ('+d.error+')':'');return;}
     const p=pending.get(d.id);if(p){pending.delete(d.id);clearTimeout(p.timer);d.ok?p.resolve(d.result):p.reject(Object.assign(Error(d.error),d.unknown?{code:'timeout'}:{}));}
   };port.start();frame.contentWindow.postMessage({type:'rb-execution-connect',session:session.id},event.origin,[channel.port2]);
 });

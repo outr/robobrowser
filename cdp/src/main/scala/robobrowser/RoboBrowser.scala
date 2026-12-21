@@ -473,10 +473,12 @@ object RoboBrowser {
       case None => identified
     }
     _ <- Task(browserConfig.prepareUserDataDir())
-    process <- CDP.createProcess(browser, browserConfig)
+    // the port Chrome really bound (`launchBound`: one chosen free can be taken by another process before Chrome binds it)
+    launched <- BrowserLauncher.launchBound(config.browser, browser, browserConfig)
+    (bound, process) = launched
     // A launch that fails, or is cancelled, once Chrome is running leaves no browser for anyone to dispose: the
     // process is ended here, or it outlives the launch with its display.
-    rb <- connected(config, browserConfig, browser, product, process, display).handleError { t =>
+    rb <- connected(config, browserConfig, bound, product, process, display).handleError { t =>
       Task { endProcess(process); fresh.foreach(removeProfile(_, Some(process))) }.flatMap(_ => Task.error(t))
     }
   } yield rb

@@ -1,4 +1,7 @@
-/* Restore before any website script, then checkpoint native storage after committed changes. */
+/* Restore before any website script, then checkpoint native storage after committed changes.
+ * A storage failure never takes the page: it is written and runs whatever the gateway answers. Restored or not is told quietly (a console line, the
+ * `robobrowser-storage` event, `__rbStorageSync.status()`, which the bridge passes to its controller as `{event:'storage'}`); a checkpoint that could
+ * not be saved stays in the page's own storage, marked pending, and is tried again (here with a growing wait, and by the next document). */
 (async () => {
   'use strict';
   const source=JSON.parse(document.getElementById('rb-storage-document').textContent);
@@ -8,6 +11,9 @@
   const factory=window.indexedDB,open=factory.open.bind(factory),drop=factory.deleteDatabase.bind(factory),list=factory.databases.bind(factory);
   const transaction=IDBDatabase.prototype.transaction,nativeFetch=window.fetch.bind(window);
   let revision=0,dirty=false,serial=0,timer=null,running=null,lastError=null,mutation=null;
+  // restored: the profile's storage is this document's (restored, imported, or this browser's own pending data); syncing: changes are checkpointed
+  let restored=false,syncing=false,retryTimer=null,retryMs=0;
+  const RetryFirstMs=2000,RetryMostMs=60000,MaxRebases=3;
   const inheritedNamespace=get.call(rawSession,namespaceKey);
   const namespace=window.opener&&(!inheritedNamespace||inheritedNamespace==='main')?crypto.randomUUID():(inheritedNamespace||'main');set.call(rawSession,namespaceKey,namespace);
   function meta(){try{return JSON.parse(get.call(rawLocal,marker)||'null');}catch{return null;}}
@@ -15,7 +21,12 @@
   async function request(body,keepalive=false){
     const text=JSON.stringify(body);if(new TextEncoder().encode(text).length>12*1024*1024)throw Error('Persistent browser storage exceeds 12 MiB');
     const response=await nativeFetch('/__rb_execution/storage',{method:'POST',headers:{'Content-Type':'application/json'},body:text,keepalive});
-    if(!response.ok)throw Error('Storage synchronization refused ('+response.status+'); local changes retained');
+    if(!response.ok){
+      let detail=null;try{detail=await response.json();}catch{}
+      const error=Error('Storage synchronization refused ('+response.status+(detail?.error?': '+detail.error:'')+'); local changes retained');
+      error.status=response.status;if(response.status===409&&Number.isFinite(detail?.revision))error.revision=detail.revision;
+      throw error;
+    }
     return response.json();
   }
   function values(storage){const data=Object.create(null);for(let i=0;i<storage.length;i++){const k=key.call(storage,i);if(k!==marker&&k!==namespaceKey)data[k]=get.call(storage,k);}return data;}
@@ -114,46 +125,95 @@
       }finally{db.close();}
     }
   }
-  function report(error){lastError=String(error);console.error('RoboBrowser storage sync:',lastError);window.dispatchEvent(new CustomEvent('robobrowser-storage-error',{detail:{message:lastError}}));}
-  function changed(){revision=Math.max(revision,meta()?.revision||0);serial++;mutation=crypto.randomUUID();dirty=true;mark();clearTimeout(timer);timer=setTimeout(()=>flush().catch(report),150);}
+  function status(){return {pending:dirty,error:lastError,revision,restored,syncing};}
+  function tell(){window.dispatchEvent(new CustomEvent('robobrowser-storage',{detail:status()}));}
+  function report(error){
+    lastError=String(error&&error.message||error);console.warn('RoboBrowser storage sync:',lastError);
+    window.dispatchEvent(new CustomEvent('robobrowser-storage-error',{detail:{message:lastError,restored}}));tell();
+  }
+  // a failure that the same data would meet again (too large, refused as invalid, a value that cannot be written): tried again only after the next change
+  function lasting(error){return error?.status===400||error?.status===413||/^(Unsupported|Persistent browser storage exceeds)/.test(String(error?.message||''));}
+  // a checkpoint that failed is tried again while anything is pending, waiting longer each time (never a loop against a gateway that refuses)
+  function retry(){
+    clearTimeout(retryTimer);if(!syncing||!dirty)return;
+    retryMs=Math.min(RetryMostMs,retryMs?retryMs*2:RetryFirstMs);
+    retryTimer=setTimeout(()=>{retryTimer=null;flush().catch(()=>{});},retryMs);
+  }
+  function changed(){if(!syncing)return;revision=Math.max(revision,meta()?.revision||0);serial++;mutation=crypto.randomUUID();dirty=true;mark();clearTimeout(timer);timer=setTimeout(()=>flush().catch(()=>{}),150);}
+  // Writes what this page's storage holds now. A 409 means the origin's checkpoint moved on without this page hearing of it (another executor, or a
+  // document of this origin that left before its answer came back while its marker still said pending): this browser's storage is the newest the
+  // person has here, so it is written again over the revision the gateway names (at most `MaxRebases` times a flush). Rejects with the failure, which
+  // is also reported and, while something is pending, tried again later.
   async function flush(){
+    if(!syncing)return;
     if(running){await running;if(dirty)return flush();return;}
-    const checkpoint=async()=>{while(dirty){
+    const checkpoint=async()=>{let rebases=0;while(dirty){
       const shared=meta();revision=Math.max(revision,shared?.revision||0);
       const stamp=shared?.mutation,payload={op:'write',revision,namespace,local:values(rawLocal),session:values(rawSession),databases:await databases()};
       if(stamp!==meta()?.mutation)continue;
-      const saved=await request(payload);revision=saved.revision;mutation=meta()?.mutation;dirty=stamp!==mutation;mark();lastError=null;
+      let saved;
+      try{saved=await request(payload);}
+      catch(error){
+        if(error.status===409&&Number.isFinite(error.revision)&&rebases<MaxRebases){rebases++;revision=error.revision;continue;}
+        throw error;
+      }
+      revision=saved.revision;mutation=meta()?.mutation;dirty=stamp!==mutation;mark();
+      if(lastError){lastError=null;tell();}
+      retryMs=0;
     }};
     running=navigator.locks?navigator.locks.request('robobrowser-storage-checkpoint',checkpoint):checkpoint();
-    try{await running;}finally{running=null;}
+    try{await running;}catch(error){report(error);if(!lasting(error))retry();throw error;}finally{running=null;}
   }
+  // 1. The profile's storage for this origin, before any website script. Whatever fails here, the page is still written (3).
+  let saved=null;const previous=meta();
+  try{saved=await request({op:'read'});}catch(error){report(error);}
+  if(saved){
+    revision=previous?.revision??saved.revision;mutation=previous?.mutation;
+    try{
+      if(previous?.dirty){
+        // this browser's own pending data is the newest: kept and checkpointed (a failure leaves it pending, tried again)
+        restored=syncing=true;dirty=true;await flush().catch(()=>{});
+      }else if(!previous||previous.revision!==saved.revision){
+        revision=saved.revision;
+        // Import existing browser-only storage once when upgrading an old profile.
+        if(saved.revision===0&&(Object.keys(values(rawLocal)).length||Object.keys(values(rawSession)).length||(await list()).length)){restored=syncing=true;dirty=true;await flush().catch(()=>{});}
+        else {await restoreDatabases(saved.databases);restoreValues(rawLocal,saved.local);restored=syncing=true;}
+      }else restored=syncing=true;
+      if(syncing){
+        if(!get.call(rawSession,marker))restoreValues(rawSession,saved.sessions?.[namespace]||{});
+        set.call(rawSession,namespaceKey,namespace);set.call(rawSession,marker,'restored');mark();
+      }
+    }catch(error){
+      // a restore that failed part way is not this origin's storage: nothing is checkpointed from it, and the marker is left as it was, so the next
+      // document restores again
+      restored=syncing=false;report(error);
+    }
+  }else if(previous?.dirty){
+    // the gateway did not answer, but this browser holds pending data of its own: kept, and checkpointed once it answers
+    restored=syncing=true;dirty=true;retry();
+  }
+  if(!restored)console.warn('RoboBrowser storage sync: this page runs without the profile\'s saved storage; its changes here are not saved to the profile.');
+  // 2. Changes checkpointed (only while syncing; `changed` ignores them otherwise).
   try{
-    const saved=await request({op:'read'}),previous=meta();revision=previous?.revision??saved.revision;mutation=previous?.mutation;
-    if(previous?.dirty){dirty=true;await flush();}
-    else if(!previous||previous.revision!==saved.revision){
-      revision=saved.revision;
-      // Import existing browser-only storage once when upgrading an old profile.
-      if(saved.revision===0&&(Object.keys(values(rawLocal)).length||Object.keys(values(rawSession)).length||(await list()).length)){dirty=true;await flush();}
-      else {await restoreDatabases(saved.databases);restoreValues(rawLocal,saved.local);}
+    if(syncing){
+      const proxies=new WeakMap();
+      for(const name of ['localStorage','sessionStorage']){
+        const raw=name==='localStorage'?rawLocal:rawSession;
+        const proxy=new Proxy(raw,{ownKeys:target=>Reflect.ownKeys(target).filter(k=>k!==marker&&k!==namespaceKey),get(target,k){if(k===marker||k===namespaceKey)return undefined;if(k==='length')return Object.keys(values(target)).length;const v=Reflect.get(target,k,target);return typeof v==='function'?v.bind(target):v;},set(target,k,v){set.call(target,String(k),String(v));changed();return true;},deleteProperty(target,k){remove.call(target,String(k));changed();return true;},defineProperty(target,k,d){if(!('value' in d))throw TypeError('Storage requires a value');set.call(target,String(k),String(d.value));changed();return true;}});
+        proxies.set(proxy,raw);Object.defineProperty(window,name,{get:()=>proxy,configurable:true});
+      }
+      Storage.prototype.getItem=function(k){return String(k)===marker||String(k)===namespaceKey?null:get.call(proxies.get(this)||this,k);};
+      Storage.prototype.key=function(index){return Object.keys(values(proxies.get(this)||this))[Number(index)>>>0]??null;};
+      for(const [name,native] of [['setItem',set],['removeItem',remove],['clear',clear]])Storage.prototype[name]=function(...args){const raw=proxies.get(this)||this;revision=Math.max(revision,meta()?.revision||0);const value=native.apply(raw,args);if(raw===rawLocal||raw===rawSession){if(raw===rawSession){set.call(rawSession,namespaceKey,namespace);set.call(rawSession,marker,'restored');}changed();}return value;};
+      IDBDatabase.prototype.transaction=function(...args){const tx=transaction.apply(this,args);if(tx.mode!=='readonly')tx.addEventListener('complete',changed,{once:true});return tx;};
+      factory.open=function(...args){const req=open(...args);req.addEventListener('upgradeneeded',()=>req.transaction.addEventListener('complete',changed,{once:true}));return req;};
+      factory.deleteDatabase=function(...args){const req=drop(...args);req.addEventListener('success',changed,{once:true});return req;};
+      addEventListener('storage',e=>{if((e.storageArea===rawLocal||e.storageArea===rawSession)&&e.key!==marker&&e.key!==namespaceKey)changed();});
+      addEventListener('pagehide',()=>{if(dirty)flush().catch(()=>{});});
     }
-    if(!get.call(rawSession,marker))restoreValues(rawSession,saved.sessions[namespace]||{});
-    set.call(rawSession,namespaceKey,namespace);set.call(rawSession,marker,'restored');mark();
-    document.open();
-    const proxies=new WeakMap();
-    for(const name of ['localStorage','sessionStorage']){
-      const raw=name==='localStorage'?rawLocal:rawSession;
-      const proxy=new Proxy(raw,{ownKeys:target=>Reflect.ownKeys(target).filter(k=>k!==marker&&k!==namespaceKey),get(target,k){if(k===marker||k===namespaceKey)return undefined;if(k==='length')return Object.keys(values(target)).length;const v=Reflect.get(target,k,target);return typeof v==='function'?v.bind(target):v;},set(target,k,v){set.call(target,String(k),String(v));changed();return true;},deleteProperty(target,k){remove.call(target,String(k));changed();return true;},defineProperty(target,k,d){if(!('value' in d))throw TypeError('Storage requires a value');set.call(target,String(k),String(d.value));changed();return true;}});
-      proxies.set(proxy,raw);Object.defineProperty(window,name,{get:()=>proxy,configurable:true});
-    }
-    Storage.prototype.getItem=function(k){return String(k)===marker||String(k)===namespaceKey?null:get.call(proxies.get(this)||this,k);};
-    Storage.prototype.key=function(index){return Object.keys(values(proxies.get(this)||this))[Number(index)>>>0]??null;};
-    for(const [name,native] of [['setItem',set],['removeItem',remove],['clear',clear]])Storage.prototype[name]=function(...args){const raw=proxies.get(this)||this;revision=Math.max(revision,meta()?.revision||0);const value=native.apply(raw,args);if(raw===rawLocal||raw===rawSession){if(raw===rawSession){set.call(rawSession,namespaceKey,namespace);set.call(rawSession,marker,'restored');}changed();}return value;};
-    IDBDatabase.prototype.transaction=function(...args){const tx=transaction.apply(this,args);if(tx.mode!=='readonly')tx.addEventListener('complete',changed,{once:true});return tx;};
-    factory.open=function(...args){const req=open(...args);req.addEventListener('upgradeneeded',()=>req.transaction.addEventListener('complete',changed,{once:true}));return req;};
-    factory.deleteDatabase=function(...args){const req=drop(...args);req.addEventListener('success',changed,{once:true});return req;};
-    addEventListener('storage',e=>{if((e.storageArea===rawLocal||e.storageArea===rawSession)&&e.key!==marker&&e.key!==namespaceKey)changed();});
-    addEventListener('pagehide',()=>{if(dirty)flush().catch(report);});
-    Object.defineProperty(window,'__rbStorageSync',{value:{flush,status:()=>({pending:dirty,error:lastError,revision})},configurable:false});
-    document.write(source);document.close();
-  }catch(error){report(error);document.body||document.documentElement.appendChild(document.createElement('body'));document.body.textContent='Browser storage could not be restored. Local data was retained. '+lastError;}
+  }catch(error){syncing=false;report(error);}
+  Object.defineProperty(window,'__rbStorageSync',{value:{flush,status},configurable:false});
+  tell();
+  // 3. The page itself, always.
+  document.open();document.write(source);document.close();
 })();

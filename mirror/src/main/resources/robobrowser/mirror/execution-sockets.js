@@ -1,8 +1,8 @@
-function installExecutionSockets({origin,base,fetch:transport}) {
+function installExecutionSockets({origin,base,fetch:transport,heard=()=>{}}) {
   const active=new Set(),encoder=new TextEncoder();
   const request=async command=>{
     const response=await transport(origin+'/__rb_execution/socket',{method:'POST',body:JSON.stringify(command)});
-    if(!response.ok)throw Error('WebSocket relay unavailable');return response.json();
+    if(!response.ok)throw Error('WebSocket relay unavailable');heard(response.headers?.get('x-rb-cookies'));return response.json();
   };
   const encode=bytes=>{let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(text);};
   class RelayedWebSocket extends EventTarget {

@@ -14,17 +14,69 @@
   for(const event of ['pointerdown','keydown'])document.addEventListener(event,e=>{if(e.isTrusted)allowPageFocus=true;},true);
   const metrics={moves:0,maxInputDelayMs:0,errors:[],media:[]};
   const effectiveBase=()=>config.hasBase?config.base:realURL(location.href);
-  installExecutionSockets({origin:ownOrigin,base:effectiveBase,fetch:originalFetch});
+  installExecutionSockets({origin:ownOrigin,base:effectiveBase,fetch:originalFetch,heard:value=>jar.heard(value)});
+  // A new origin's key is SHA-256(session + "\n" + origin), its first 12 hex digits, as ExecutionGateway.originKey computes it:
+  // the page names the mapped site at once and registers the origin asynchronously (the gateway holds the site's first request
+  // until then). Only where the gateway says how its sites are spelled (config.site) and within its origin budget; else, and on a
+  // key collision, it asks.
+  const sha256=(()=>{
+    const K=new Uint32Array(64),H=new Uint32Array(8);let n=0;
+    for(let c=2;n<64;c++){let prime=true;for(let d=2;d*d<=c;d++)if(c%d===0){prime=false;break;}if(!prime)continue;if(n<8)H[n]=((Math.sqrt(c)%1)*4294967296)>>>0;K[n++]=((Math.cbrt(c)%1)*4294967296)>>>0;}
+    const r=(x,k)=>(x>>>k)|(x<<(32-k));
+    return text=>{
+      const bytes=new TextEncoder().encode(text),length=bytes.length,words=new Uint32Array(((length+72)>>6)<<4),W=new Uint32Array(64),h=H.slice();
+      for(let i=0;i<length;i++)words[i>>2]|=bytes[i]<<(24-(i&3)*8);
+      words[length>>2]|=0x80<<(24-(length&3)*8);words[words.length-1]=length*8;
+      for(let j=0;j<words.length;j+=16){
+        for(let t=0;t<64;t++)W[t]=t<16?words[j+t]:(W[t-16]+(r(W[t-15],7)^r(W[t-15],18)^(W[t-15]>>>3))+W[t-7]+(r(W[t-2],17)^r(W[t-2],19)^(W[t-2]>>>10)))|0;
+        let [a,b,c,d,e,f,g,k]=h;
+        for(let t=0;t<64;t++){
+          const t1=(k+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+K[t]+W[t])|0,t2=((r(a,2)^r(a,13)^r(a,22))+((a&b)^(a&c)^(b&c)))|0;
+          k=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;
+        }
+        [a,b,c,d,e,f,g,k].forEach((v,i)=>h[i]=(h[i]+v)|0);
+      }
+      return [...h].map(v=>v.toString(16).padStart(8,'0')).join('');
+    };
+  })();
+  const registering=new Set();let registration=null;
+  function register(real){
+    registering.add(real);
+    registration??=Promise.resolve().then(()=>{
+      const list=[...registering].slice(0,64);list.forEach(o=>registering.delete(o));registration=null;if(registering.size)register([...registering][0]);
+      return originalFetch(ownOrigin+'/__rb_execution/maps',{method:'POST',body:JSON.stringify(list),credentials:'same-origin'}).then(r=>r.ok?r.json():[]).then(result=>{
+        for(const m of result)if(mappings.get(m.upstream)!==m.origin){reverseOrigins.delete(mappings.get(m.upstream));mappings.set(m.upstream,m.origin);reverseOrigins.set(m.origin,m.upstream);}
+      }).catch(()=>{});
+    });
+  }
+  // The session's origin budget as this document was served: past it, the gateway is asked, and refuses at once.
+  let budget=Number(config.budget)||0;
+  function derived(real){
+    if(!config.site||budget<=0)return null;budget--;
+    const site=config.site.prefix+sha256(config.session+'\n'+real).slice(0,12)+config.site.suffix;
+    if(reverseOrigins.has(site))return null;
+    mappings.set(real,site);reverseOrigins.set(site,real);register(real);return site;
+  }
   function map(value){
     let u;try{u=new URL(String(value),effectiveBase());}catch{return String(value);}
-    if(!['http:','https:'].includes(u.protocol)||u.hostname.endsWith('.'+config.session+'.localhost'))return String(value);
-    let origin=mappings.get(u.origin);
+    if(!['http:','https:'].includes(u.protocol)||reverseOrigins.has(u.origin))return String(value);
+    let origin=mappings.get(u.origin)||derived(u.origin);
     if(!origin){
       // Registration failures must not silently fall back to a direct frontend request.
       const r=new XMLHttpRequest();originalOpen.call(r,'POST',ownOrigin+'/__rb_execution/map',false);r.send(u.origin+'/');
-      if(r.status!==200)throw Error('Unable to map upstream origin');origin=new URL(JSON.parse(r.responseText).url).origin;mappings.set(u.origin,origin);reverseOrigins.set(origin,u.origin);
+      if(r.status!==200)throw Error('Unable to map upstream origin');const result=JSON.parse(r.responseText);origin=new URL(result.url).origin;mappings.set(result.upstream,origin);reverseOrigins.set(origin,result.upstream);
     }
     return origin+u.pathname+u.search+u.hash;
+  }
+  // The gateway validates unknown origins against this session's live registry, including
+  // origins discovered by redirects after this document's initial configuration was emitted.
+  function isMappedOrigin(origin){
+    if(reverseOrigins.has(origin))return true;
+    try{
+      const r=new XMLHttpRequest();originalOpen.call(r,'POST',ownOrigin+'/__rb_execution/origin',false);r.send(origin);
+      if(r.status!==200)return false;const real=JSON.parse(r.responseText).upstream;
+      if(!real)return false;reverseOrigins.set(origin,real);mappings.set(real,origin);return true;
+    }catch{return false;}
   }
   // Keep auxiliary windows inside this session's mapped origins. They inherit the iframe sandbox.
   const nativeWindowOpen=window.open.bind(window),nativePostMessage=window.postMessage,nativeOpener=window.opener;
@@ -35,7 +87,75 @@
     child.pending.clear();
   }
   function liveChildren(){for(const [id,child] of childWindows)if(child.window.closed||(child.element&&!child.element.isConnected)){releaseChild(child);childWindows.delete(id);}return [...childWindows.values()];}
+  // New browsing contexts handed to the embedding shell (2.5.6, mirror/README.md "New windows and downloads handed to the shell"): once the controller
+  // asks for it (`openPolicy`), a window the page opens (window.open, a link or form with a target naming a new context, a modified or middle click)
+  // and a download link of this origin are not opened by the browser but sent to the controller as `{event:'open', kind:'window'|'download', url,
+  // local, from}`: the page's original address, its mapped one and the page asking. A context the browser opened itself would hold none of the
+  // application's admission (a partitioned cookie is the frame's) and be served anonymously. No opener reference is kept (a delegated window is a
+  // context of the application's, as `noopener` makes it); `window.open` answers a stand-in whose location may still be set (opened blank, then
+  // navigated), or null under `noopener`. What a page makes itself (a Blob, a `data:` address) and `_self`/`_parent`/`_top` are left to the browser.
+  let delegateOpens=false;
+  function newContext(name){
+    const n=String(name??'').trim(),l=n.toLowerCase();
+    if(!n||l==='_self'||l==='_parent'||l==='_top')return false;
+    if(l==='_blank')return true;
+    if(n===window.name)return false;
+    return ![...document.querySelectorAll('iframe,frame')].some(f=>f.name===n);
+  }
+  function openTarget(value,base){
+    let u;try{u=new URL(String(value),base);}catch{return null;}
+    if(reverseOrigins.has(u.origin)&&u.pathname==='/__rb_execution/navigate'){try{u=new URL(u.searchParams.get('target'));}catch{return null;}}
+    if(!['http:','https:'].includes(u.protocol))return null;
+    const url=realURL(u.href);let local;
+    try{local=map(url);if(!reverseOrigins.has(new URL(local).origin))return null;}catch{return null;}
+    return {url,local};
+  }
+  function delegate(kind,value,base){
+    if(!delegateOpens||!port)return false;
+    const t=openTarget(value,base);if(!t)return false;
+    port.postMessage({event:'open',kind,url:t.url,local:t.local,from:location.href});return true;
+  }
+  // whether an address is this document's own origin, read through the gateway's navigation route (an origin the document did not know yet is
+  // linked through it, on this origin)
+  function isOwnOrigin(value){const t=openTarget(value,location.href);try{return !!t&&new URL(t.local).origin===location.origin;}catch{return false;}}
+  function delegatedWindow(first){
+    let href=String(first||''),closed=false;
+    const go=v=>{if(!closed){href=String(v);delegate('window',v,effectiveBase());}};
+    const loc={get href(){return href||'about:blank';},set href(v){go(v);},assign:go,replace:go,reload(){},toString(){return loc.href;}};
+    return {get closed(){return closed;},close(){closed=true;},focus(){},blur(){},postMessage(){},get location(){return loc;},set location(v){go(v);},opener:null,name:''};
+  }
+  function anchorOf(e){for(const n of e.composedPath())if(n instanceof Element&&n.matches('a[href],area[href]'))return n;return null;}
+  function clicked(e,middle){
+    if(!delegateOpens||e.defaultPrevented)return;
+    const a=anchorOf(e);if(!a)return;const href=a.href;
+    if(!href||/^(blob|data|javascript|about):/i.test(href))return;
+    // a browser ignores `download` across origins (it navigates instead), so only this origin's is a download
+    const download=a.hasAttribute('download')&&isOwnOrigin(href);
+    if(!download&&!(middle||e.ctrlKey||e.metaKey||e.shiftKey||newContext(a.target)))return;
+    if(delegate(download?'download':'window',href,location.href))e.preventDefault();
+  }
+  addEventListener('click',e=>{if(e.button===0)clicked(e,false);});
+  addEventListener('auxclick',e=>{if(e.button===1)clicked(e,true);});
+  addEventListener('submit',e=>{
+    if(!delegateOpens||e.defaultPrevented||!(e.target instanceof HTMLFormElement))return;
+    const f=e.target,s=e.submitter;
+    if(!newContext(s?.hasAttribute('formtarget')?s.formTarget:f.target))return;
+    // a GET form's answer is an address; a POST's body cannot be handed over, so it is left to the browser
+    if(String((s?.hasAttribute('formmethod')?s.formMethod:f.method)||'get').toLowerCase()!=='get')return;
+    let u;try{u=new URL((s?.hasAttribute('formaction')?s.formAction:f.action)||location.href,location.href);}catch{return;}
+    let data;try{data=new FormData(f,s||undefined);}catch{data=new FormData(f);}
+    const q=new URLSearchParams();for(const [k,v] of data)if(typeof v==='string')q.append(k,v);
+    u.search=q.toString();
+    if(delegate('window',u.href,location.href))e.preventDefault();
+  });
   window.open=function(url,target,features){
+    const name=target===undefined?'_blank':String(target);
+    if(delegateOpens&&port&&(name===''||newContext(name))){
+      const noopener=/(^|[\s,])(noopener|noreferrer)(?=$|[\s,=])/i.test(String(features??''));
+      const first=url==null?'':String(url);
+      if(first===''||first==='about:blank')return noopener?null:delegatedWindow('');
+      if(delegate('window',first,effectiveBase()))return noopener?null:delegatedWindow(first);
+    }
     if(liveChildren().filter(c=>c.kind==='window').length>=16)return null;
     const opened=nativeWindowOpen(url?map(url):url,target,features);
     if(!opened||opened===window||opened===parent||opened===top)return opened;
@@ -88,21 +208,99 @@
   }
   // Location is unforgeable; intercept cancelable document navigation at the browser boundary.
   window.navigation?.addEventListener('navigate',event=>{
-    if(!event.cancelable||event.formData||event.downloadRequest||event.navigationType==='traverse')return;
+    // a download this page starts that no click above saw (an anchor never in the document, clicked by script): handed to the controller too
+    const downloading=event.downloadRequest!==null&&event.downloadRequest!==undefined;
+    if(downloading&&delegateOpens&&event.cancelable&&!/^(blob|data):/i.test(event.destination.url)&&
+       isOwnOrigin(event.destination.url)&&
+       delegate('download',event.destination.url,location.href)){event.preventDefault();return;}
+    if(!event.cancelable||event.formData||downloading||event.navigationType==='traverse')return;
     const target=map(event.destination.url);
-    if(target===event.destination.url)return;
+    // A document navigation started after a cookie write waits for it, so the site sees the cookie.
+    const waits=!event.destination.sameDocument&&jar.pending();
+    if(target===event.destination.url&&!waits)return;
     event.preventDefault();
-    queueMicrotask(()=>event.navigationType==='replace'?location.replace(target):location.assign(target));
+    const go=()=>event.navigationType==='replace'?location.replace(target):location.assign(target);
+    if(waits)jar.settled().then(go);else queueMicrotask(go);
   });
   for(const name of ['pushState','replaceState']){
     const original=history[name];history[name]=function(state,title,url){return arguments.length<3?original.call(this,state,title):original.call(this,state,title,url==null?url:map(url));};
   }
-  function cookieOperation(value){
-    const r=new XMLHttpRequest();originalOpen.call(r,'POST',ownOrigin+'/__rb_execution/cookies',false);
-    r.send(JSON.stringify({path:location.pathname+location.search,...(value===undefined?{}:{value:String(value)})}));
-    if(r.status!==200)throw Error('Cookie synchronization failed');return JSON.parse(r.responseText).value;
-  }
-  Object.defineProperty(Document.prototype,'cookie',{configurable:true,get(){return cookieOperation();},set(value){cookieOperation(value);}});
+  // document.cookie is served from a copy kept here, never a synchronous request. The gateway seeds it with the document
+  // (config.cookies: this origin's script-visible cookies at every path, never HttpOnly) and answers every exchange with its
+  // own copy, which replaces ours with the writes it has not yet applied laid over it. A write applies here at once (the
+  // gateway's rules, as far as a page can know them; what only the jar knows, an HttpOnly cookie of that name or a public
+  // suffix, is corrected by its answer) and goes to the gateway in order, one exchange at a time; a bridged fetch, an
+  // asynchronous XHR or a navigation started after it waits for it. A bridged response that set cookies carries this origin's
+  // new copy (X-RB-Cookies), taken before the page sees the response; an opaque or redirected one, focus, a page shown again
+  // and every 10 s while read and visible ask the gateway, asynchronously.
+  const jar=(()=>{
+    const https=upstream.protocol==='https:',host=upstream.hostname,MaxDate=253402300799999;
+    let base=config.cookies?.list||[],version=config.cookies?.version||null,copy=base,read=false;
+    const unsent=[],sent=[];let busy=null,wanted=false,waiters=[];
+    const docPath=()=>location.pathname||'/';
+    const pathMatch=(cookie,path)=>path===cookie||(path.startsWith(cookie)&&(cookie.endsWith('/')||path[cookie.length]==='/'));
+    const domainMatch=(domain,hostOnly)=>hostOnly?host===domain:host===domain||(host.endsWith('.'+domain)&&!/^[0-9.]+$/.test(host)&&!host.includes(':'));
+    function apply(list,write){
+      const line=write.value;if(line.length>4096)return list;
+      const parts=line.split(';'),first=parts[0],eq=first.indexOf('=');if(eq<0)return list;
+      const name=first.slice(0,eq).trim(),value=first.slice(eq+1).trim();if(!name)return list;
+      let domain=null,path=null,maxAge=null,expires=null,secure=false,httpOnly=false,sameSite=null;
+      for(const part of parts.slice(1)){
+        const i=part.indexOf('='),key=(i<0?part:part.slice(0,i)).trim().toLowerCase(),v=i<0?'':part.slice(i+1).trim();
+        if(key==='domain'&&v)domain=v.replace(/^\./,'').toLowerCase();
+        else if(key==='path')path=v.startsWith('/')?v:null;
+        else if(key==='max-age'&&/^-?[0-9]+$/.test(v))maxAge=Number(v);
+        else if(key==='expires'){const t=Date.parse(v);if(!Number.isNaN(t))expires=t;}
+        else if(key==='secure')secure=true;
+        else if(key==='httponly')httpOnly=true;
+        else if(key==='samesite')sameSite=v.toLowerCase();
+        else if(key==='partitioned')return list;
+      }
+      const hostOnly=domain===null;if(!hostOnly&&!domainMatch(domain,false))return list;
+      if(path===null){const p=write.path.split('?')[0],slash=p.lastIndexOf('/');path=slash>0?p.slice(0,slash):'/';}
+      if(httpOnly||(secure&&!https)||(sameSite==='none'&&!secure)||(name.startsWith('__Secure-')&&!secure)||
+        (name.startsWith('__Host-')&&!(secure&&hostOnly&&path==='/'))||name.startsWith('__Http-')||name.startsWith('__Host-Http-'))return list;
+      const e=maxAge!==null?(maxAge<=0?0:Date.now()+maxAge*1000):expires!==null?expires:MaxDate;
+      const d=hostOnly?host:domain,same=c=>c.d===d&&c.p===path&&c.n===name,at=list.findIndex(same);
+      if(e<=Date.now())return at<0?list:list.filter((_,i)=>i!==at);
+      const cookie={n:name,v:value,d,h:hostOnly,p:path,s:secure,e};
+      return at<0?[...list,cookie]:list.map((c,i)=>i===at?cookie:c);
+    }
+    const derive=()=>{copy=[...sent,...unsent].reduce(apply,base);};
+    function settle(){if(!unsent.length&&!sent.length){const w=waiters;waiters=[];w.forEach(f=>f());}}
+    function pump(){
+      if(busy||(!unsent.length&&!wanted))return;
+      const batch=unsent.splice(0,64);wanted=false;sent.push(...batch);
+      busy=originalFetch(ownOrigin+'/__rb_execution/cookies',{method:'POST',credentials:'same-origin',body:JSON.stringify({path:location.pathname+location.search,writes:batch.map(w=>({path:w.path,value:w.value})),known:version})})
+        .then(r=>{if(!r.ok)throw Error('Cookie synchronization failed');return r.json();})
+        .then(answer=>{if(answer.cookies){base=answer.cookies.list;version=answer.cookies.version;}})
+        .catch(()=>{})
+        .finally(()=>{sent.splice(0,batch.length);derive();busy=null;settle();pump();});
+    }
+    let soon=null;
+    // Gathered: one exchange (a digest when nothing changed) for a burst of causes.
+    const refresh=()=>{wanted=true;soon??=setTimeout(()=>{soon=null;pump();},30);};
+    addEventListener('focus',refresh);addEventListener('pageshow',e=>{if(e.persisted)refresh();});
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refresh();});
+    setInterval(()=>{if(read&&document.visibilityState==='visible')refresh();},10000);
+    // Writes still waiting when the document goes are sent with keepalive.
+    addEventListener('pagehide',()=>{if(!unsent.length)return;const batch=unsent.splice(0);try{originalFetch(ownOrigin+'/__rb_execution/cookies',{method:'POST',credentials:'same-origin',keepalive:true,body:JSON.stringify({path:location.pathname+location.search,writes:batch})});}catch{}});
+    return {
+      get(){
+        read=true;const now=Date.now(),path=docPath();
+        return copy.map((c,i)=>[c,i]).filter(([c])=>c.e>now&&pathMatch(c.p,path)).sort((a,b)=>b[0].p.length-a[0].p.length||a[1]-b[1]).map(([c])=>c.n+'='+c.v).join('; ');
+      },
+      set(value){const write={path:location.pathname+location.search,value:String(value)};copy=apply(copy,write);unsent.push(write);queueMicrotask(pump);},
+      pending:()=>unsent.length>0||sent.length>0,
+      heard(value){
+        if(!value)return;if(value==='stale'){refresh();return;}
+        try{const c=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(value.replace(/-/g,'+').replace(/_/g,'/')),ch=>ch.charCodeAt(0))));if(c.version!==version){base=c.list;version=c.version;derive();}}catch{refresh();}
+      },
+      settled:()=>new Promise(resolve=>{waiters.push(resolve);settle();}),
+      refresh
+    };
+  })();
+  Object.defineProperty(Document.prototype,'cookie',{configurable:true,get(){return this===document?jar.get():'';},set(value){if(this===document)jar.set(value);}});
   function requestURL(value,credentials){
     const mapped=map(value);const u=new URL(mapped,effectiveBase());
     if(!reverseOrigins.has(u.origin))return mapped;
@@ -115,10 +313,16 @@
     if(!['omit','same-origin','include'].includes(credentials))return originalFetch(input,init);
     if(input instanceof Request)input=new Request(requestURL(input.url,credentials),input);
     else input=requestURL(input,credentials);
-    return originalFetch(input,init);
+    const go=()=>originalFetch(input,init).then(response=>{
+      if(credentials!=='omit'){if(response.type==='opaque'||response.redirected)jar.refresh();else jar.heard(response.headers.get('x-rb-cookies'));}
+      return response;
+    });
+    return jar.pending()?jar.settled().then(go):go();
   };
   const xhrRequests=new WeakMap(),nativeSend=XMLHttpRequest.prototype.send,nativeHeader=XMLHttpRequest.prototype.setRequestHeader,nativeMime=XMLHttpRequest.prototype.overrideMimeType;
+  const nativeAbort=XMLHttpRequest.prototype.abort,nativeAddListener=EventTarget.prototype.addEventListener,xhrOpens=new WeakMap();let xhrAborted=new WeakSet(),xhrOpenCount=0;
   XMLHttpRequest.prototype.open=function(method,url,...rest){
+    xhrOpens.set(this,++xhrOpenCount);xhrAborted.delete(this);
     xhrRequests.set(this,{method,url,rest,headers:[]});return originalOpen.call(this,method,map(url),...rest);
   };
   XMLHttpRequest.prototype.setRequestHeader=function(name,value){const result=nativeHeader.call(this,name,value);xhrRequests.get(this)?.headers.push([name,value]);return result;};
@@ -131,9 +335,17 @@
       this.withCredentials=withCredentials;this.timeout=timeout;this.responseType=responseType;
       for(const [name,value] of info.headers)nativeHeader.call(this,name,value);
       if(info.mime)nativeMime.call(this,info.mime);xhrRequests.delete(this);
+      // getAllResponseHeaders lists only what the page may read, without the console's "unsafe header" noise.
+      nativeAddListener.call(this,'readystatechange',function(){if(this.readyState===2)jar.heard(/^x-rb-cookies:\s*(.*)$/im.exec(this.getAllResponseHeaders())?.[1]?.trim());});
+      if(info.rest[0]!==false&&jar.pending()){
+        const x=this,opened=xhrOpens.get(this);
+        jar.settled().then(()=>{if(x.readyState===XMLHttpRequest.OPENED&&xhrOpens.get(x)===opened&&!xhrAborted.has(x))nativeSend.call(x,body);});
+        return;
+      }
     }
     return nativeSend.call(this,body);
   };
+  XMLHttpRequest.prototype.abort=function(){xhrAborted.add(this);return nativeAbort.call(this);};
   const xhrURL=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'responseURL');
   Object.defineProperty(XMLHttpRequest.prototype,'responseURL',{...xhrURL,get(){return realURL(xhrURL.get.call(this));}});
   const originalAttribute=Element.prototype.setAttribute,originalGet=Element.prototype.getAttribute;
@@ -235,8 +447,8 @@
     }catch(error){life.close();throw error;}
   }
   function recoverMedia(n,event,probe=false){
-    if(!(n instanceof HTMLVideoElement)||(!probe&&n.error?.code!==4)||!nativeCurrentSrc.get.call(n).startsWith('http:'))return;
-    const url=nativeCurrentSrc.get.call(n),originalSource=n.getAttribute('src');if(!new URL(url).hostname.endsWith('.'+config.session+'.localhost'))return;
+    if(!(n instanceof HTMLVideoElement)||(!probe&&n.error?.code!==4)||!/^https?:/.test(nativeCurrentSrc.get.call(n)))return;
+    const url=nativeCurrentSrc.get.call(n),originalSource=n.getAttribute('src');if(!isMappedOrigin(new URL(url).origin))return;
     const prior=recovering.get(n);
     if((prior?.url===url&&((prior.status!=='failed'&&(probe||prior.status!=='inspection-unavailable'))||prior.notifying))||aliases.has(url))return;
     if(!probe)event.stopImmediatePropagation();
@@ -287,14 +499,18 @@
     }
     const physicalOrigin=nativeMessageOrigin.get.call(e);
     if(child&&e.data?.type==='rb-execution-ready'&&e.data.session===config.session){
-      if(!(()=>{try{return new URL(e.data.url).origin===physicalOrigin&&new URL(physicalOrigin).hostname.endsWith('.'+config.session+'.localhost')&&new URL(physicalOrigin).port===new URL(ownOrigin).port;}catch{return false;}})())return;
+      if(!(()=>{try{return new URL(e.data.url).origin===physicalOrigin&&isMappedOrigin(physicalOrigin);}catch{return false;}})())return;
       releaseChild(child);child.url=realURL(e.data.url);
       const channel=new MessageChannel(),epoch=crypto.randomUUID();child.port=channel.port1;
       channel.port1.onmessage=event=>{
         if(child.port!==channel.port1)return;
         const d=event.data;
-        if(d.event==='connected'){child.epoch=epoch;child.port.postMessage({op:'focusPolicy',allow:allowPageFocus});return;}
+        if(d.event==='connected'){child.epoch=epoch;child.port.postMessage({op:'focusPolicy',allow:allowPageFocus});child.port.postMessage({op:'openPolicy',delegate:delegateOpens});return;}
         if(d.event==='leaving'){releaseChild(child);return;}
+        // a frame's storage state goes up as this document's controller hears its own, marked as a frame's
+        if(d.event==='storage'){port?.postMessage({...storageOf(d),frame:true});return;}
+        // a frame's new window or download goes up to this document's controller as it is
+        if(d.event==='open'){if(delegateOpens&&port&&['window','download'].includes(d.kind))port.postMessage({event:'open',kind:d.kind,url:String(d.url),local:String(d.local),from:String(d.from)});return;}
         const request=child.pending.get(d.id);if(request){clearTimeout(request.timer);child.pending.delete(d.id);d.ok?request.resolve(d.result):request.reject(Object.assign(Error(d.error),{unknown:!!d.unknown}));}
       };
       channel.port1.start();nativePostMessage.call(child.window,{type:'rb-execution-connect',session:config.session},physicalOrigin,[channel.port2]);return;
@@ -302,7 +518,7 @@
     if(parent!==window&&physicalSource===parent&&e.origin===config.parent&&e.data?.type==='rb-execution-reconnect'&&e.data.session===config.session){ready();return;}
     if(e.data?.type!=='rb-execution-connect'||e.data.session!==config.session||!e.ports[0])return;
     const controller=parent!==window?parent:nativeOpener;
-    const validOrigin=physicalOrigin===config.parent||(()=>{try{return new URL(physicalOrigin).hostname.endsWith('.'+config.session+'.localhost')&&new URL(physicalOrigin).port===new URL(ownOrigin).port;}catch{return false;}})();
+    const validOrigin=physicalOrigin===config.parent||(()=>{try{return isMappedOrigin(physicalOrigin);}catch{return false;}})();
     if(!controller||physicalSource!==controller||!validOrigin||e.data?.type!=='rb-execution-connect'||e.data.session!==config.session||!e.ports[0])return;
     port?.close();port=e.ports[0];
     const replyPort=port;
@@ -311,6 +527,7 @@
       try{
         let result;
         if(op==='focusPolicy'){allowPageFocus=!!event.data.allow;for(const child of liveChildren())child.port?.postMessage({op:'focusPolicy',allow:allowPageFocus});result=true;}
+        else if(op==='openPolicy'){delegateOpens=!!event.data.delegate;for(const child of liveChildren())child.port?.postMessage({op:'openPolicy',delegate:delegateOpens});result=true;}
         else if(op==='storageFlush'){const depth=Number(event.data.depth)||0;if(depth>16)throw Error('Storage frame traversal limit exceeded');for(const child of liveChildren().filter(c=>c.port&&c.epoch)){await childCommand(child.kind==='frame'?{op:'frameCommand',frameId:child.id,frameEpoch:child.epoch,command:{op:'storageFlush',depth:depth+1}}:{op:'windowCommand',windowId:child.id,windowEpoch:child.epoch,command:{op:'storageFlush',depth:depth+1}});}await window.__rbStorageSync?.flush();result=window.__rbStorageSync?.status()||{pending:false};}
         else if(op==='storageStatus')result=window.__rbStorageSync?.status()||{pending:false};
         else if(op==='state')result={localURL:location.href,url:config.upstream+location.pathname+location.search+location.hash,title:document.title,metrics,storage:window.__rbStorageSync?.status(),fixture:window.executionFixture?.state()??null};
@@ -338,8 +555,13 @@
         else throw Error('Unknown local operation');
         replyPort.postMessage({id,ok:true,result:result??null});
       }catch(error){replyPort.postMessage({id,ok:false,error:String(error),unknown:!!error.unknown});}
-    };port.start();port.postMessage({event:'connected'});
+    };port.start();port.postMessage({event:'connected'});storageTold();
   });
+  // The storage script's state (execution-storage.js), told to the controller as it connects and whenever it changes: whether the profile's storage
+  // was restored, whether a checkpoint is pending or failed. Never anything stored, only the state and its words, so the controller can say it quietly.
+  function storageOf(x){return {event:'storage',restored:x?.restored!==false,syncing:x?.syncing!==false,pending:!!x?.pending,error:x?.error?String(x.error).slice(0,300):null};}
+  function storageTold(){const s=window.__rbStorageSync?.status();if(s&&port)port.postMessage(storageOf(s));}
+  addEventListener('robobrowser-storage',e=>{if(port)port.postMessage(storageOf(e.detail));});
   const ready=()=>{const controller=parent!==window?parent:nativeOpener;if(controller)nativePostMessage.call(controller,{type:'rb-execution-ready',session:config.session,url:location.href},'*');};
   addEventListener('pagehide',()=>{for(const life of progressiveMedia.values())life.close();for(const child of liveChildren()){releaseChild(child);if(child.kind==='window')child.window.close();}childWindows.clear();port?.postMessage({event:'leaving'});port?.close();port=null;});
   addEventListener('pageshow',e=>{if(e.persisted)ready();});

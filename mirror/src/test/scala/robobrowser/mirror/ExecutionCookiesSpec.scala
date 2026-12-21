@@ -48,4 +48,31 @@ class ExecutionCookiesSpec extends AnyFunSuite {
     assert(one.header("https://example.com/").nonEmpty)
     assert(two.header("https://example.com/").isEmpty)
   }
+  test("the page's copy holds this site's script-visible cookies at every path, and nothing else") {
+    val jar=new ExecutionCookies(()=>"https://a.example.com/")
+    response(jar,"https://a.example.com/account/login","host=1; Path=/","shared=2; Domain=example.com; Path=/","scoped=3; Path=/account",
+      "secret=4; Path=/; HttpOnly","safe=5; Secure; Path=/","gone=6; Path=/; Max-Age=0")
+    response(jar,"https://b.example.com/","other=7; Path=/")
+    response(jar,"https://unrelated.example/","far=8; Path=/")
+    def names(url:String)=jar.scriptCopy(url)("list").asVector.map(_("n").asString).toSet
+    assert(names("https://a.example.com/")==Set("host","shared","scoped","safe"))
+    assert(names("http://a.example.com/")==Set("host","shared","scoped"))
+    assert(names("https://b.example.com/")==Set("shared","other"))
+    val scoped=jar.scriptCopy("https://a.example.com/")("list").asVector.find(_("n").asString=="scoped").get
+    assert(scoped("p").asString=="/account"&&scoped("h").asBoolean&&scoped("d").asString=="a.example.com")
+    val before=jar.scriptCopy("https://a.example.com/")("version")
+    response(jar,"https://b.example.com/","other=changed; Path=/")
+    response(jar,"https://a.example.com/","secret=rotated; Path=/; HttpOnly")
+    assert(jar.scriptCopy("https://a.example.com/")("version")==before,"another site's or an HttpOnly change is not this copy's")
+    jar.scriptWrites(Seq("https://a.example.com/"->"host=2; Path=/","https://a.example.com/"->"host=3; Path=/"))
+    assert(jar.scriptCopy("https://a.example.com/")("version")!=before)
+    assert(jar.scriptRead("https://a.example.com/").contains("host=3"))
+  }
+  test("origin keys are SHA-256 of session and origin, as the bridge computes them") {
+    val session="0123456789abcdef0123456789abcdef"
+    val expected=java.security.MessageDigest.getInstance("SHA-256").digest((session+"\nhttps://example.org").getBytes("UTF-8")).take(6).map(b=>f"${b&0xff}%02x").mkString
+    assert(ExecutionGateway.originKey(session,"https://example.org")==expected&&expected.matches("[0-9a-f]{12}"))
+    assert(ExecutionGateway.originOf(URI.create("HTTPS://Example.ORG:443/x"))=="https://example.org")
+    assert(ExecutionGateway.originOf(URI.create("http://example.org:8080/"))=="http://example.org:8080")
+  }
 }

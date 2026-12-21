@@ -11,11 +11,24 @@ import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CopyOnWriteAr
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.jdk.CollectionConverters.*
 
-/** Owns one Chrome process. Tab handles never own or destroy that process.
+/** Carries CDP text to a browser's own DevTools endpoint (`webSocketDebuggerUrl`), however it is reached: a TCP WebSocket, a unix-domain
+  * socket, a tunnel. What comes back is handed to the [[BrowserHost]] it was attached for ([[BrowserHost.attach]]). */
+trait BrowserTransport {
+  /** One whole CDP message; returns once it is sent. Called one at a time. */
+  def send(text: String): Unit
+  /** The connection given up. */
+  def close(): Unit
+}
+
+/** Owns one Chrome process, or is attached to one somebody else runs ([[BrowserHost.attach]]: no process, profile or lock of its own, and [[stop]]
+  * only lets go of the connection). Tab handles never own or destroy that process.
   * Uses the browser-level socket and flattened CDP sessions. */
-final class BrowserHost private(val profile: Path, process: scala.sys.process.Process,
-                                socket: WebSocket, pending: ConcurrentHashMap[Long, CompletableFuture[Json]],
-                                listeners: CopyOnWriteArrayList[Json => Unit], alive: AtomicBoolean, temporaryProfile: Boolean, profileLock:java.nio.channels.FileLock, profileChannel:java.nio.channels.FileChannel, networkProxy:Option[BrowserNetworkProxy]) {
+final class BrowserHost private(owned: Option[BrowserHost.Owned], transport: BrowserTransport, pending: ConcurrentHashMap[Long, CompletableFuture[Json]],
+                                listeners: CopyOnWriteArrayList[Json => Unit], alive: AtomicBoolean) {
+  /** Whether this host started its browser (and ends it), rather than being attached to a running one. */
+  def ownsBrowser:Boolean=owned.nonEmpty
+  /** The profile folder of the browser this host owns. */
+  def profile:Path=owned.map(_.directory).getOrElse(throw new IllegalStateException("An attached browser's profile is not this host's"))
   val generation:String=java.util.UUID.randomUUID().toString
   private val stopped = new AtomicBoolean(false)
   private val ids = new AtomicLong()
@@ -26,7 +39,7 @@ final class BrowserHost private(val profile: Path, process: scala.sys.process.Pr
     tab.send("Page.bringToFront").sync();action
   }
   private val shutdownHook=new Thread(()=>stop().sync(),"robobrowser-host-shutdown")
-  Runtime.getRuntime.addShutdownHook(shutdownHook)
+  if(ownsBrowser)Runtime.getRuntime.addShutdownHook(shutdownHook)
 
   def isAlive:Boolean=alive.get() && !stopped.get()
 
@@ -42,7 +55,7 @@ final class BrowserHost private(val profile: Path, process: scala.sys.process.Pr
         session.toList.map(s => "sessionId" -> str(s))
       sendLock.synchronized {
         if(Thread.currentThread().isInterrupted)throw new InterruptedException("CDP request cancelled before dispatch")
-        socket.sendText(JsonFormatter.Compact(obj(fields*)), true).get(10, TimeUnit.SECONDS) }
+        transport.send(JsonFormatter.Compact(obj(fields*))) }
       awaitingResponse=true
       val response = answer.get(timeoutSeconds, TimeUnit.SECONDS)
       response.get("error").foreach(e => throw new RuntimeException(s"CDP $method: ${e("message").asString}"))
@@ -80,6 +93,15 @@ final class BrowserHost private(val profile: Path, process: scala.sys.process.Pr
     }.toList
   }}
 
+  /** The page targets there are now (id, address, title, opener), nothing attached. */
+  def pages:Task[List[BrowserPage]]=send("Target.getTargets").map(_("targetInfos").asVector.toList.filter(_("type").asString=="page").map(t=>
+    BrowserPage(t("targetId").asString,t.get("url").map(_.asString).getOrElse(""),t.get("title").map(_.asString).getOrElse(""),t.get("openerId").map(_.asString))))
+
+  /** A handle on the one target `id`, a session of its own on it, with no CDP domain enabled: a page cannot tell that anything is attached (an enabled
+    * `Runtime` can be told from a page's own script), and the other pages are left alone. [[BrowserTab.release]] ends the session. */
+  def attachTab(id:String):Task[BrowserTab]=send("Target.attachToTarget",obj("targetId"->str(id),"flatten"->bool(true))).map(r=>
+    new BrowserTab(this,id,r("sessionId").asString,None,None))
+
   def createContext():Task[String]=send("Target.createBrowserContext",obj("disposeOnDetach"->bool(true))).map(_("browserContextId").asString)
   def closeContext(id:String):Task[Unit]=send("Target.disposeBrowserContext",obj("browserContextId"->str(id))).map(_=>())
 
@@ -88,14 +110,23 @@ final class BrowserHost private(val profile: Path, process: scala.sys.process.Pr
     all <- tabs
   } yield all.find(_.id == result("targetId").asString).get
 
+  private def ended():Unit={
+    alive.set(false);transport.close()
+    pending.values().asScala.foreach(_.completeExceptionally(new IllegalStateException("Browser host stopped")))
+    pending.clear()
+    handles.values().asScala.foreach(_.detachListeners());handles.clear();listeners.clear()
+  }
+
+  /** Ends the browser this host owns; an attached one goes on running, its connection (and every session on it) let go. */
   def stop(): Task[Unit] = Task {
-    if (stopped.compareAndSet(false, true)) {
+    if (stopped.compareAndSet(false, true)) owned.fold(ended()) { o =>
+      import o.*
       val exited=new CompletableFuture[Unit]()
       Thread.ofVirtual().start(new Runnable{def run():Unit={
         try {
           process.exitValue()
           profileLock.release();profileChannel.close()
-          if(temporaryProfile)BrowserHost.removeProfile(profile)
+          if(temporaryProfile)BrowserHost.removeProfile(directory)
           exited.complete(())
         }catch{case e:Throwable=>exited.completeExceptionally(e)}
       }})
@@ -108,10 +139,7 @@ final class BrowserHost private(val profile: Path, process: scala.sys.process.Pr
             exited.get(5,TimeUnit.SECONDS)
         }
       } finally {
-        alive.set(false);socket.abort()
-        pending.values().asScala.foreach(_.completeExceptionally(new IllegalStateException("Browser host stopped")))
-        pending.clear()
-        handles.values().asScala.foreach(_.detachListeners());handles.clear();listeners.clear()
+        ended()
         try Runtime.getRuntime.removeShutdownHook(shutdownHook) catch{case _:IllegalStateException=>()}
         networkProxy.foreach(_.close())
       }
@@ -121,6 +149,35 @@ final class BrowserHost private(val profile: Path, process: scala.sys.process.Pr
 }
 
 object BrowserHost {
+  /** What a host that started its browser holds: the process, its profile (deleted with it when temporary) under an exclusive lock, its network proxy. */
+  private final case class Owned(directory:Path,process:scala.sys.process.Process,temporaryProfile:Boolean,profileLock:java.nio.channels.FileLock,
+                                 profileChannel:java.nio.channels.FileChannel,networkProxy:Option[BrowserNetworkProxy])
+
+  /** A host on a browser somebody else started and ends, through a connection the caller makes to its DevTools: `connect` is given what hears each
+    * whole message from the browser and what is told once the connection closed, and answers what sends to it. Nothing is asked of the browser here. */
+  def attach(connect:(String=>Unit,()=>Unit)=>BrowserTransport):Task[BrowserHost]=Task {
+    val wire=new Wire
+    new BrowserHost(None,connect(wire.text,()=>wire.fail()),wire.pending,wire.events,wire.alive)
+  }
+
+  /** What comes from a browser: an answer to the request that waits for it, an event to every listener. */
+  private final class Wire {
+    val pending = new ConcurrentHashMap[Long, CompletableFuture[Json]]()
+    val events = new CopyOnWriteArrayList[Json => Unit]()
+    val alive = new AtomicBoolean(true)
+    def text(message:String):Unit={
+      val msg = JsonParser(message)
+      msg.get("id") match {
+        case Some(id) => Option(pending.get(id.asLong)).foreach(_.complete(msg))
+        case None => events.asScala.foreach(f => try f(msg) catch { case _: Exception => () })
+      }
+    }
+    def fail(): Unit = {
+      alive.set(false)
+      pending.values().asScala.foreach(_.completeExceptionally(new IllegalStateException("Browser connection lost")))
+    }
+  }
+
   private def removeProfile(profile:Path):Unit=try {
     val paths=Files.walk(profile)
     try paths.sorted(java.util.Comparator.reverseOrder()).forEach(p=>Files.deleteIfExists(p))finally paths.close()
@@ -147,19 +204,20 @@ object BrowserHost {
     }
   }
   def start(config: BrowserConfig = BrowserConfig(), profile: Option[Path] = None, networkPolicy:Option[BrowserNetworkPolicy] = None): Task[BrowserHost] = Task {
-    val browser = Browser.auto().resolvePort()
+    val chosen = Browser.auto().resolvePort()
     val directory = profile.getOrElse(Files.createTempDirectory("robobrowser-host-")).toAbsolutePath.normalize()
     Files.createDirectories(directory)
     val channel=java.nio.channels.FileChannel.open(directory.resolve(".robobrowser.lock"),java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE)
     val profileLock=try Option(channel.tryLock()).getOrElse(throw new IllegalStateException("Browser profile is already in use"))
       catch{case e:Exception=>channel.close();throw new IllegalStateException("Browser profile is already in use",e)}
     var networkProxy:Option[BrowserNetworkProxy]=None
-    val process = try {
+    // the port Chrome really bound (`BrowserLauncher.launchBound`: one chosen free can be taken by another process before Chrome binds it)
+    val (browser, process) = try {
       recoverOrphan(directory)
       networkProxy=networkPolicy.map(new BrowserNetworkProxy(_))
       val base=config.copy(userDataDir=directory.toFile)
       val cfg=networkProxy.map(_.configure(base)).getOrElse(base)
-      cfg.prepareUserDataDir();BrowserLauncher.createProcess(browser,cfg).sync()
+      cfg.prepareUserDataDir();BrowserLauncher.launchBound(Browser.auto(),chosen,cfg).sync()
     }catch{case e:Throwable=>networkProxy.foreach(_.close());profileLock.release();channel.close();if(profile.isEmpty)removeProfile(directory);throw e}
     try {
       val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
@@ -171,38 +229,28 @@ object BrowserHost {
           endpoint = Some(JsonParser(client.send(request, HttpResponse.BodyHandlers.ofString()).body())("webSocketDebuggerUrl").asString)
         } catch { case _: Exception => Thread.sleep(100) }
       }
-      val pending = new ConcurrentHashMap[Long, CompletableFuture[Json]]()
-      val events = new CopyOnWriteArrayList[Json => Unit]()
-      val alive = new AtomicBoolean(true)
+      val wire = new Wire
       val listener = new WebSocket.Listener {
         private val buffer = new StringBuilder
         override def onOpen(ws: WebSocket): Unit = ws.request(1)
         override def onText(ws: WebSocket, text: CharSequence, last: Boolean): java.util.concurrent.CompletionStage[?] = {
-          if(buffer.length+text.length()>32*1024*1024){buffer.clear();fail();ws.abort();return CompletableFuture.completedFuture(null)}
+          if(buffer.length+text.length()>32*1024*1024){buffer.clear();wire.fail();ws.abort();return CompletableFuture.completedFuture(null)}
           buffer.append(text)
-          if (last) {
-            try {
-              val msg = JsonParser(buffer.toString)
-              msg.get("id") match {
-                case Some(id) => Option(pending.get(id.asLong)).foreach(_.complete(msg))
-                case None => events.asScala.foreach(f => try f(msg) catch { case _: Exception => () })
-              }
-            } finally buffer.clear()
-          }
+          if (last) try wire.text(buffer.toString) finally buffer.clear()
           ws.request(1)
           CompletableFuture.completedFuture(null)
         }
-        override def onError(ws: WebSocket, error: Throwable): Unit = fail()
+        override def onError(ws: WebSocket, error: Throwable): Unit = wire.fail()
         override def onClose(ws: WebSocket, status: Int, reason: String): java.util.concurrent.CompletionStage[?] = {
-          fail(); CompletableFuture.completedFuture(null)
-        }
-        private def fail(): Unit = {
-          alive.set(false)
-          pending.values().asScala.foreach(_.completeExceptionally(new IllegalStateException("Browser connection lost")))
+          wire.fail(); CompletableFuture.completedFuture(null)
         }
       }
       val socket = client.newWebSocketBuilder().buildAsync(URI.create(endpoint.getOrElse(throw new RuntimeException("Chrome startup timed out"))), listener).get(10, TimeUnit.SECONDS)
-      val host=new BrowserHost(directory, process, socket, pending, events, alive, profile.isEmpty,profileLock,channel,networkProxy)
+      val transport=new BrowserTransport {
+        def send(text:String):Unit={socket.sendText(text,true).get(10,TimeUnit.SECONDS);()}
+        def close():Unit=socket.abort()
+      }
+      val host=new BrowserHost(Some(Owned(directory,process,profile.isEmpty,profileLock,channel,networkProxy)),transport,wire.pending,wire.events,wire.alive)
       try {
         val pid=host.send("SystemInfo.getProcessInfo").sync()("processInfo").asVector.find(_("type").asString=="browser").get("id").asLong
         val handle=ProcessHandle.of(pid)
@@ -213,6 +261,7 @@ object BrowserHost {
       }catch{case _:Exception=>scribe.warn("Managed browser process identity unavailable; abrupt-owner recovery cannot be guaranteed")}
       host
     } catch {case t:Throwable=>
+      scribe.error("Browser startup failed", t)
       networkProxy.foreach(_.close())
       process.destroy()
       Thread.ofVirtual().start(new Runnable{def run():Unit=try process.exitValue() finally{profileLock.release();channel.close();if(profile.isEmpty)removeProfile(directory)}})
@@ -220,6 +269,9 @@ object BrowserHost {
     }
   }
 }
+
+/** A page target as the browser lists it. */
+final case class BrowserPage(id:String,url:String,title:String,opener:Option[String])
 
 final case class BrowserFrame(id:String, parent:Option[String], sessionId:String, contextId:Long, rootId:String, contextGeneration:String) {
   def identity:String=s"$sessionId:$contextGeneration"
@@ -387,6 +439,12 @@ final class BrowserTab private[robobrowser](val host: BrowserHost, val id: Strin
     val params=List("expression"->str(expression),"returnByValue"->bool(true),"awaitPromise"->bool(false),"timeout"->num(timeoutMs)):::
       context.toList.map(c=>"contextId"->num(c))
     BrowserTab.value(host.send("Runtime.evaluate",obj(params*),Some(owner)).sync())
+  }
+  /** This handle's own session ended, the page left as it is (what [[BrowserHost.attachTab]] made). */
+  def release(): Task[Unit] = Task {
+    detachListeners()
+    try host.send("Target.detachFromTarget",obj("sessionId"->str(sessionId))).sync() catch{case _:Exception=>()}
+    ()
   }
   def close(): Task[Unit] = host.send("Target.closeTarget", obj("targetId" -> str(id))).map(_ => ())
 }
