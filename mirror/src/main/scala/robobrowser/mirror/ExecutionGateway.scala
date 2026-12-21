@@ -42,6 +42,7 @@ final class ExecutionGateway(address:String, profileDirectory:Option[java.nio.fi
     val http=new okhttp3.OkHttpClient.Builder().proxy(transport)
       .protocols(java.util.List.of(okhttp3.Protocol.HTTP_1_1))
       .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+      .eventListenerFactory(ExecutionHttp.events)
       .connectTimeout(15,java.util.concurrent.TimeUnit.SECONDS).readTimeout(30,java.util.concurrent.TimeUnit.SECONDS).build()
     val sockets=new ExecutionSockets(http,cookies)
     val fixtureHttp=http.newBuilder().proxy(Proxy.NO_PROXY).build()
@@ -439,7 +440,7 @@ final class ExecutionGateway(address:String, profileDirectory:Option[java.nio.fi
       val hasBody=contentLength>0||e.getRequestHeaders.getFirst("Transfer-Encoding")!=null||Set("POST","PUT","PATCH","PROPPATCH","REPORT")(method)
       val payload=if(hasBody)new ExecutionUploadBody(e.getRequestBody,contentLength,maxUploadBytes)else null
       // a destination the network policy refuses is said in words (BrowserNetworkRefused), never the JDK's "SOCKS: Connection not allowed by ruleset"
-      val response=try client.newCall(request.method(method,payload).build()).execute() catch {
+      val response=try ExecutionHttp.execute(client,request.method(method,payload).build()) catch {
         case socks:java.net.SocketException if robobrowser.BrowserNetworkRefused.bySocks(socks)=>
           val u=URI.create(url)
           throw networkPolicy.refusal(u.getHost,if(u.getPort != -1)u.getPort else if(u.getScheme=="https")443 else 80).getOrElse(socks)

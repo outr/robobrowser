@@ -79,7 +79,7 @@ For application-owned layouts, implement `ExecutionOriginAdapter`: `scheme`, `po
 
 Forward the original public `Host` and `Origin` headers through the authenticated tunnel. The gateway uses the configured external scheme even when its connection is plain HTTP behind TLS termination; it does not trust forwarded-proto/host headers. Unknown hosts, wrong ports and unregistered sessions cannot fall through to shell/control routes. The bridge validates newly discovered origins through `POST /__rb_execution/origin`; include this route alongside all existing `/__rb_execution/*` resources. Its registered-origin cache avoids lookups for known frames and media.
 
-`extraFrameAncestors` permits the application to embed the shell and executing pages. It does not grant that application direct bridge control: only `parent` or a registered same-session parent/opener can connect. The gateway still has no per-request admission hook (R6); applications must authenticate and authorize every tunneled request before `route`, and every control call before `command`.
+`extraFrameAncestors` permits the application to embed the shell and executing pages. It does not grant that application direct bridge control: only `parent` or a registered same-session parent/opener can connect. Use the per-request admission hook described below to authorize resource requests, and authorize every control call before `command`.
 
 Persistent keys/session IDs are unchanged; reopening a named profile uses the new configured domain and restores acknowledged storage. Browser-native state from the old physical origin is not itself migrated. Verify the new origin configuration with `spec.ExecutionOriginsAcceptance` (isolated test TLS certificate and DNS mapping); the full acceptance script includes it.
 
@@ -152,3 +152,9 @@ read it back with percent escapes only, a `+` kept (`ExecutionGateway.targetPara
 and writes it again (`%2B` coming back as `+`) once turned an OAuth answer's `scope=email+openid` into `email openid` when its refresh went through
 `navigate`, and the navigation failed "Illegal character in query". `ExecutionTargetParamSpec` reads targets back directly and through such a door;
 `spec.ExecutionConsentRedirectAcceptance`'s `allowGoogle` refreshes to an origin the page never named, in Google's answer shape.
+
+## Stale upstream connections (2.5.15-SNAPSHOT)
+
+The gateway retries a bodyless GET or HEAD once when OkHttp reports that it acquired a pooled connection without establishing a new one, and execution fails with an EOF, connection reset or broken pipe before returning response headers. The retry uses a new empty pool, retaining no idle connection after the response closes. It preserves the original request headers, cookies, proxy and network policy; other sessions' connections are not evicted.
+
+A failure on a fresh connection, timeout, cancellation, TLS failure, HTTP error response or interrupted response body is not retried. Neither are methods other than GET/HEAD or requests with bodies. Applications adopting this version should remove their outer stale-connection retry to avoid multiplying attempts. `ExecutionHttpSpec` verifies actual pooled/fresh socket sequences, the gateway response, the one-retry limit and requests that must not be replayed.
