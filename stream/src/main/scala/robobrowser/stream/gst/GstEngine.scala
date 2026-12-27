@@ -2,7 +2,7 @@ package robobrowser.stream.gst
 
 import org.freedesktop.gstreamer.{ElementFactory, Gst, State, Version}
 
-import scala.util.Try
+import scala.util.control.NonFatal
 
 /** Process-wide GStreamer state: one guarded `Gst.init` per JVM (never
   * deinitialized — native state is left for JVM exit) and the encoder probe.
@@ -26,15 +26,22 @@ object GstEngine {
   private val required: List[String] = List("ximagesrc", "webrtcbin", "h264parse", "rtph264pay")
 
   /** Left(error) when the native libraries fail to load/initialize. */
-  lazy val initResult: Either[String, Unit] = Try {
+  lazy val initResult: Either[String, Unit] = attempt {
     if (!Gst.isInitialized) {
       Gst.init(Version.of(1, 18), "robobrowser", "--gst-disable-segtrap")
     }
-  }.toEither.left.map(t => Option(t.getMessage).getOrElse(t.getClass.getName))
+  }.left.map(t => Option(t.getMessage).getOrElse(t.getClass.getName))
+
+  /** `f`, or why it failed. A host without the native libraries raises a `LinkageError` when they are loaded, and at each
+    * later use of a class that needed them; `Try` takes those as fatal and lets them through. */
+  private def attempt[A](f: => A): Either[Throwable, A] = try Right(f) catch {
+    case e: LinkageError => Left(e)
+    case NonFatal(e) => Left(e)
+  }
 
   /** ElementFactory.find throws IllegalArgumentException for missing elements
     * (verified against 1.4.0) rather than returning null. */
-  def elementAvailable(name: String): Boolean = Try(ElementFactory.find(name)).isSuccess
+  def elementAvailable(name: String): Boolean = attempt(ElementFactory.find(name)).isRight
 
   /** Required elements that are missing (empty when streaming can proceed). */
   lazy val missingElements: List[String] = required.filterNot(elementAvailable)
@@ -44,7 +51,7 @@ object GstEngine {
     * tested with a READY state transition before being selected. */
   lazy val selectedEncoder: Option[String] = encoderPreference.find(e => elementAvailable(e) && smokeTest(e))
 
-  private def smokeTest(name: String): Boolean = Try {
+  private def smokeTest(name: String): Boolean = attempt {
     val element = ElementFactory.make(name, s"robobrowser-probe-$name")
     try {
       val ready = element.setState(State.READY)
